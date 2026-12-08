@@ -95,7 +95,7 @@ impl Encoding {
         match self {
             Self::Gzip => read_limited(MultiGzDecoder::new(input), &mut output, limit)?,
             Self::Zstd => {
-                let mut decoder = zstd::stream::read::Decoder::new(input)?;
+                let mut decoder = zstd::stream::read::Decoder::with_buffer(input)?;
                 // Cap the decoder's window before it allocates memory for the frame.
                 let window_log = limit
                     .clamp(8 * 1024 * 1024, 128 * 1024 * 1024)
