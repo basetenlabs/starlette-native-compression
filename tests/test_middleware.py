@@ -245,3 +245,39 @@ asyncio.run(main())
         cwd=Path(__file__).parent,
         check=True,
     )
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="uses Linux CPU affinity"
+)
+def test_cancelled_codec_calls_allow_interpreter_shutdown():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """import asyncio
+import os
+
+from starlette_native_compression import _native
+
+os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+
+async def main():
+    payload = b"example response" * 5000
+    jobs = [_native.compress(payload, "zstd") for _ in range(12)]
+    for job in jobs[1::2]:
+        job.cancel()
+    results = await asyncio.gather(*jobs, return_exceptions=True)
+    for index, result in enumerate(results):
+        if index % 2:
+            assert isinstance(result, asyncio.CancelledError)
+        else:
+            assert await _native.decompress(result, "zstd", len(payload)) == payload
+
+asyncio.run(main())
+""",
+        ],
+        cwd=Path(__file__).parent,
+        check=True,
+        timeout=10,
+    )

@@ -1,14 +1,51 @@
 use std::io::{self, Read, Write};
+use std::sync::{Arc, OnceLock};
 
 use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use pyo3_async_runtimes::tokio::future_into_py;
+use tokio::sync::Semaphore;
+
+mod runtime;
+#[cfg(test)]
+mod tests;
+
+use runtime::future_into_py;
 
 create_exception!(_native, DecodeError, PyValueError);
 create_exception!(_native, OutputLimitExceeded, PyValueError);
+
+static CODEC_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn codec_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+}
+
+fn codec_slots() -> &'static Arc<Semaphore> {
+    CODEC_SLOTS.get_or_init(|| Arc::new(Semaphore::new(codec_worker_count())))
+}
+
+async fn run_codec<T, F>(slots: &Arc<Semaphore>, codec: F) -> PyResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    tokio::task::spawn_blocking(move || {
+        // The worker keeps its slot even if the caller stops awaiting it.
+        let _permit = permit;
+        codec()
+    })
+    .await
+    .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+}
 
 #[derive(Clone, Copy)]
 enum Encoding {
@@ -98,14 +135,19 @@ fn read_limited(
 }
 
 #[pyfunction]
-fn compress<'py>(py: Python<'py>, input: &[u8], encoding: &str) -> PyResult<Bound<'py, PyAny>> {
+fn compress<'py>(
+    py: Python<'py>,
+    input: Py<PyBytes>,
+    encoding: &str,
+) -> PyResult<Bound<'py, PyAny>> {
     let encoding = Encoding::parse(encoding)?;
-    let input = input.to_vec();
     future_into_py(py, async move {
-        let result = tokio::task::spawn_blocking(move || encoding.encode(&input))
-            .await
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        let result = run_codec(codec_slots(), move || {
+            let bytes = Python::attach(|py| input.as_bytes(py));
+            encoding.encode(bytes)
+        })
+        .await?
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         Ok(Python::attach(|py| PyBytes::new(py, &result).unbind()))
     })
 }
@@ -113,38 +155,33 @@ fn compress<'py>(py: Python<'py>, input: &[u8], encoding: &str) -> PyResult<Boun
 #[pyfunction]
 fn decompress<'py>(
     py: Python<'py>,
-    input: &[u8],
+    input: Py<PyBytes>,
     encoding: &str,
     limit: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
     let encoding = Encoding::parse(encoding)?;
-    if input.is_empty() {
+    if input.as_bytes(py).is_empty() {
         return Err(DecodeError::new_err("empty encoded body"));
     }
-    let input = input.to_vec();
     future_into_py(py, async move {
-        let result = tokio::task::spawn_blocking(move || encoding.decode(&input, limit))
-            .await
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
-            .map_err(|error| match error {
-                DecodeFailure::Invalid(error) => DecodeError::new_err(error.to_string()),
-                DecodeFailure::LimitExceeded => {
-                    OutputLimitExceeded::new_err("decoded body exceeds limit")
-                }
-            })?;
+        let result = run_codec(codec_slots(), move || {
+            let bytes = Python::attach(|py| input.as_bytes(py));
+            encoding.decode(bytes, limit)
+        })
+        .await?
+        .map_err(|error| match error {
+            DecodeFailure::Invalid(error) => DecodeError::new_err(error.to_string()),
+            DecodeFailure::LimitExceeded => {
+                OutputLimitExceeded::new_err("decoded body exceeds limit")
+            }
+        })?;
         Ok(Python::attach(|py| PyBytes::new(py, &result).unbind()))
     })
 }
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    // The bridge keeps this builder and starts the process-wide runtime on first use.
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    builder
-        .worker_threads(1)
-        .max_blocking_threads(workers.min(8));
-    pyo3_async_runtimes::tokio::init(builder);
+    runtime::register_shutdown(module.py())?;
 
     module.add("DecodeError", module.py().get_type::<DecodeError>())?;
     module.add(
