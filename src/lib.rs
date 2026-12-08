@@ -1,6 +1,8 @@
 use std::io::{self, Read, Write};
 use std::sync::{Arc, OnceLock};
 
+use brotli::reader::StandardAlloc;
+use brotli::BrotliResult;
 use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -102,12 +104,67 @@ impl Encoding {
                 decoder.window_log_max(window_log)?;
                 read_limited(decoder, &mut output, limit)?;
             }
-            Self::Brotli => {
-                read_limited(brotli::Decompressor::new(input, 4096), &mut output, limit)?;
-            }
+            Self::Brotli => decode_brotli(input, &mut output, limit)?,
         }
         Ok(output)
     }
+}
+
+fn decode_brotli(input: &[u8], output: &mut Vec<u8>, limit: usize) -> Result<(), DecodeFailure> {
+    // The strict state rejects the non-standard large-window extension, which
+    // keeps the window and the decoder's ring buffer within the RFC 7932 limits.
+    let mut state = brotli::BrotliState::new_strict(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+    let mut available_in = input.len();
+    let mut input_offset = 0;
+    let mut total_out = 0;
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let mut available_out = buffer.len().min((limit - output.len()).saturating_add(1));
+        let mut output_offset = 0;
+        let result = brotli::BrotliDecompressStream(
+            &mut available_in,
+            &mut input_offset,
+            input,
+            &mut available_out,
+            &mut output_offset,
+            &mut buffer,
+            &mut total_out,
+            &mut state,
+        );
+        if output_offset > limit - output.len() {
+            return Err(DecodeFailure::LimitExceeded);
+        }
+        output.extend_from_slice(&buffer[..output_offset]);
+        match result {
+            BrotliResult::NeedsMoreOutput => {}
+            // The whole input is already available, so waiting for more means truncation.
+            BrotliResult::NeedsMoreInput => {
+                return Err(DecodeFailure::Invalid(invalid_data(
+                    "truncated brotli stream",
+                )));
+            }
+            BrotliResult::ResultFailure => {
+                return Err(DecodeFailure::Invalid(invalid_data(
+                    "invalid brotli stream",
+                )));
+            }
+            // Exactly one stream is accepted; bytes after its end are not part of it.
+            BrotliResult::ResultSuccess if input_offset == input.len() => return Ok(()),
+            BrotliResult::ResultSuccess => {
+                return Err(DecodeFailure::Invalid(invalid_data(
+                    "trailing data after brotli stream",
+                )));
+            }
+        }
+    }
+}
+
+fn invalid_data(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 enum DecodeFailure {

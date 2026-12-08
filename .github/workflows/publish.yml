@@ -4,12 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to publish (for example, v0.1.0)'
+        description: 'Existing final release tag to publish (for example, v0.1.0); the tag-push Release run for the same commit must have succeeded'
         required: true
         type: string
 
 permissions:
   contents: read
+  actions: read
   id-token: write
 
 jobs:
@@ -19,58 +20,42 @@ jobs:
     environment:
       name: pypi
       url: https://pypi.org/p/starlette-native-compression
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
     steps:
-      - name: Validate tag
-        env:
-          TAG: ${{ inputs.tag }}
+      - name: Download the tested distributions from the tag build
+        shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Expected a final release tag like v0.1.0, got: $TAG"
-            exit 1
-          fi
-      - name: Download GitHub release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          gh release download "$TAG" --dir dist --pattern '*.whl' --pattern '*.tar.gz' --clobber
-      - name: Verify release asset versions
-        env:
-          TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq '.sha')
+          runs=$(gh api "repos/$GH_REPO/actions/workflows/release.yml/runs?event=push&status=success&head_sha=$commit")
+          run=$(jq -er --arg tag "$TAG" --arg sha "$commit" '
+            first(.workflow_runs[] | select(.head_branch == $tag and .head_sha == $sha)) | .id
+          ' <<< "$runs")
+          gh run download "$run" --dir "$RUNNER_TEMP/tag-build"
+
+          mkdir dist
           shopt -s nullglob
-          assets=(dist/*)
-          python3 - "$TAG" "${assets[@]}" <<'PY'
-          import os
-          import re
-          import sys
-
-          tag = sys.argv[1]
-          version = tag.removeprefix("v")
-          files = [os.path.basename(path) for path in sys.argv[2:]]
-          if not files:
-              sys.exit("no release assets found")
-
-          name = re.compile(
-              rf"^starlette[_-]native[_-]compression-{re.escape(version)}(?:-.*)?\.(?:whl|tar\.gz)$"
-          )
-          invalid = sorted(file for file in files if not name.match(file))
-          if invalid:
-              sys.exit(f"asset names do not match {tag}: {invalid}")
-          if not any(file.endswith(".whl") for file in files):
-              sys.exit("no wheel assets found")
-          if not any(file.endswith(".tar.gz") for file in files):
-              sys.exit("no sdist asset found")
-
-          print(f"Verified {tag} release assets:")
-          for file in sorted(files):
-              print(f"  {file}")
-          PY
+          version=${TAG#v}
+          for dir in "$RUNNER_TEMP"/tag-build/*; do
+            files=("$dir"/*)
+            [[ ${#files[@]} -eq 1 && -f "${files[0]}" ]]
+            file=${files[0]##*/}
+            case "${dir##*/}:$file" in
+              sdist:starlette_native_compression-"$version".tar.gz) ;;
+              wheel-*:starlette_native_compression-"$version"-*.whl) ;;
+              *) echo "::error::Unexpected distribution $file"; exit 1 ;;
+            esac
+            [[ ! -e "dist/$file" ]]
+            mv "${files[0]}" "dist/$file"
+          done
+          # release.yml checks platform and ABI coverage before the run can succeed.
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          [[ ${#wheels[@]} -eq 10 && ${#sdists[@]} -eq 1 ]]
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:

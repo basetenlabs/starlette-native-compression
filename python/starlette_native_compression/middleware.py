@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
@@ -14,13 +15,16 @@ Headers = list[tuple[bytes, bytes]]
 
 _CODECS = ("zstd", "br", "gzip")
 _QVALUE = re.compile(rb"q\s*=\s*(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)", re.IGNORECASE)
-_TRANSFORM_HEADERS = {b"content-length", b"etag", b"accept-ranges"}
+_TRANSFORM_HEADERS = {b"content-length", b"transfer-encoding", b"etag", b"accept-ranges"}
 _SKIP_HEADERS = {
     b"content-encoding",
     b"content-range",
     b"content-md5",
+    b"digest",
     b"content-digest",
     b"repr-digest",
+    b"signature",
+    b"signature-input",
 }
 
 
@@ -81,6 +85,26 @@ async def _plain_error(
     await send({"type": "http.response.body", "body": body})
 
 
+class _WireLimitExceeded(Exception):
+    pass
+
+
+async def _read_encoded_body(receive: Receive, limit: int) -> bytes | None:
+    chunks = bytearray()
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            return None
+        chunk = message.get("body", b"")
+        if len(chunk) > limit - len(chunks):
+            raise _WireLimitExceeded
+        if not message.get("more_body", False) and not chunks:
+            return bytes(chunk)
+        chunks.extend(chunk)
+        if not message.get("more_body", False):
+            return bytes(chunks)
+
+
 class CompressionMiddleware:
     """Decode compressed HTTP requests and negotiate compression for HTTP responses."""
 
@@ -94,6 +118,7 @@ class CompressionMiddleware:
         max_compressed_size: int = 16 * 1024 * 1024,
         max_decoded_size: int = 64 * 1024 * 1024,
         min_response_size: int = 1024,
+        max_in_flight: int = 16,
     ) -> None:
         self.app = app
         self.encodings = tuple(encodings)
@@ -101,15 +126,24 @@ class CompressionMiddleware:
             encoding not in _CODECS for encoding in self.encodings
         ):
             raise ValueError("encodings must contain gzip, zstd, or br")
-        if max_compressed_size <= 0 or max_decoded_size <= 0 or min_response_size < 0:
+        if (
+            max_compressed_size <= 0
+            or max_decoded_size <= 0
+            or type(max_in_flight) is not int
+            or max_in_flight <= 0
+            or min_response_size < 0
+        ):
             raise ValueError(
-                "request limits must be positive and min_response_size nonnegative"
+                "max_compressed_size, max_decoded_size, and max_in_flight must be "
+                "positive; min_response_size must be nonnegative"
             )
         self.decompress_requests = decompress_requests
         self.compress_responses = compress_responses
         self.max_compressed_size = max_compressed_size
         self.max_decoded_size = max_decoded_size
         self.min_response_size = min_response_size
+        self._request_slots = threading.BoundedSemaphore(max_in_flight)
+        self._response_slots = threading.BoundedSemaphore(max_in_flight)
 
     async def __call__(self, scope: Message, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -141,25 +175,27 @@ class CompressionMiddleware:
             )
             return
 
-        encoded = bytearray()
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            chunk = message.get("body", b"")
-            if len(encoded) + len(chunk) > self.max_compressed_size:
-                await _plain_error(send, 413, b"Compressed request body too large")
-                return
-            encoded.extend(chunk)
-            if not message.get("more_body", False):
-                break
-
+        if not self._request_slots.acquire(blocking=False):
+            await _plain_error(send, 503, b"Too many in-flight codec operations")
+            return
         try:
-            decoding = _native.decompress(
-                bytes(encoded), encoding, self.max_decoded_size
-            )
-            del encoded, message, chunk
+            await self._decode_and_call_app(scope, receive, send, encoding)
+        finally:
+            self._request_slots.release()
+
+    async def _decode_and_call_app(
+        self, scope: Message, receive: Receive, send: Send, encoding: str
+    ) -> None:
+        try:
+            encoded = await _read_encoded_body(receive, self.max_compressed_size)
+            if encoded is None:
+                return
+            decoding = _native.decompress(encoded, encoding, self.max_decoded_size)
+            del encoded
             body = await decoding
+        except _WireLimitExceeded:
+            await _plain_error(send, 413, b"Compressed request body too large")
+            return
         except _native.OutputLimitExceeded:
             await _plain_error(send, 413, b"Decoded request body too large")
             return
@@ -170,7 +206,7 @@ class CompressionMiddleware:
         headers = [
             (name, value)
             for name, value in scope.get("headers", [])
-            if name.lower() not in {b"content-encoding", b"content-length"}
+            if name.lower() not in {b"content-encoding", b"content-length", b"transfer-encoding"}
         ]
         headers.append((b"content-length", str(len(body)).encode("ascii")))
         delivered = False
@@ -209,6 +245,9 @@ class CompressionMiddleware:
                 "http.response.pathsend",
                 "http.response.zerocopysend",
             }:
+                # Extensions can require the start event to precede their message.
+                head, start = start, None
+                await send(head)
                 await send(message)
                 return
 
@@ -235,7 +274,22 @@ class CompressionMiddleware:
             if encoding is not None and (
                 len(body) >= self.min_response_size or not identity_allowed
             ):
-                body = await _native.compress(body, encoding)
+                if not self._response_slots.acquire(blocking=False):
+                    if identity_allowed:
+                        await send({**head, "headers": headers})
+                        await send(message)
+                        return
+                    await _plain_error(
+                        send,
+                        503,
+                        b"Too many in-flight codec operations",
+                        [(b"vary", b"Accept-Encoding")],
+                    )
+                    return
+                try:
+                    body = await _native.compress(body, encoding)
+                finally:
+                    self._response_slots.release()
                 headers = [
                     (key, value)
                     for key, value in headers

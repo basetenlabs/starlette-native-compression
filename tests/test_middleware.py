@@ -29,6 +29,7 @@ CODECS = {
 def starlette_app(**kwargs):
     async def echo(request):
         assert "content-encoding" not in request.headers
+        assert "transfer-encoding" not in request.headers
         body = await request.body()
         assert request.headers["content-length"] == str(len(body))
         return PlainTextResponse(body, headers={"Vary": "Origin", "ETag": '"plain"'})
@@ -190,6 +191,9 @@ def test_fastapi_request_only():
         ({"Content-Encoding": "gzip"}, 200, False),
         ({"Cache-Control": "no-transform"}, 200, False),
         ({"Content-Digest": "sha-256=:AAAA:"}, 200, False),
+        ({"Digest": "sha-256=example"}, 200, False),
+        ({"Signature-Input": "sig=()"}, 200, False),
+        ({"Signature": "sig=:AAAA:"}, 200, False),
         ({"Content-Range": "bytes 0-10/100"}, 206, False),
         ({"Content-Type": "text/event-stream; charset=utf-8"}, 200, False),
         ({}, 200, True),
@@ -276,6 +280,46 @@ async def main():
 
 asyncio.run(main())
 """,
+        ],
+        cwd=Path(__file__).parent,
+        check=True,
+        timeout=10,
+    )
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="uses fork")
+@pytest.mark.parametrize("warm_parent", [False, True])
+def test_child_runtime_lifecycle(warm_parent):
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """import asyncio
+import os
+import sys
+
+from starlette_native_compression import _native
+
+async def roundtrip():
+    payload = b"sample"
+    encoded = await _native.compress(payload, "gzip")
+    assert await _native.decompress(encoded, "gzip", len(payload)) == payload
+
+warm_parent = sys.argv[1] == "True"
+if warm_parent:
+    asyncio.run(roundtrip())
+pid = os.fork()
+if pid == 0:
+    try:
+        asyncio.run(roundtrip())
+    except RuntimeError as error:
+        assert warm_parent and "belongs to the parent process" in str(error)
+    else:
+        assert not warm_parent
+    sys.exit(0)
+assert os.waitpid(pid, 0)[1] == 0
+""",
+            str(warm_parent),
         ],
         cwd=Path(__file__).parent,
         check=True,

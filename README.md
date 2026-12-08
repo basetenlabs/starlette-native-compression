@@ -35,6 +35,8 @@ The default limits are 16 MiB for the compressed body and 64 MiB for the
 decoded body. Set `max_compressed_size` and `max_decoded_size` in bytes to
 change them. Limit violations return 413, malformed compressed bodies return
 400, and unsupported or stacked encodings return 415.
+Brotli request decoding accepts the standard format and rejects the large-window
+extension to bound decoder memory.
 
 If your app verifies a signature or digest over the encoded request body,
 perform that check before this middleware decodes it.
@@ -52,8 +54,13 @@ bypassed when a client requires a supported encoding and disallows identity.
 For an eligible single-body response, the middleware returns 406 if the client
 explicitly disallows identity and offers no supported encoding. Streaming
 responses, server-sent events, file-send extensions, partial responses, and
-responses that already have a content encoding pass through. Responses that
-carry a digest or specify `Cache-Control: no-transform` also pass through.
+responses that already have a content encoding pass through. Once the app
+sends a body event with `more_body=True`, the middleware forwards that event
+and awaits the downstream send before the producer continues. SSE headers
+pass through immediately. For other eligible responses, headers may wait
+until the first body event. Responses carrying a digest or HTTP message
+signature also pass through. Set `Cache-Control: no-transform` on sensitive
+responses that combine secrets with user-controlled text.
 
 ## Runtime
 
@@ -63,7 +70,14 @@ each process when the first codec call runs. A lazy semaphore shared by
 compression and decompression admits up to eight codec jobs per process,
 limited by the available CPU count. Calls waiting for a slot can be cancelled.
 Once a job has been submitted, it holds its slot until the worker exits.
-Waiting calls still hold their input bytes in memory. The codecs run outside
+Each middleware instance admits up to 16 compressed requests and 16 response
+compressions at a time. Set `max_in_flight` to tune each limit for the process
+memory budget. A compressed request takes a slot before the middleware reads
+its body and keeps it until the app returns. At capacity it returns 503.
+For a buffered response at capacity it sends the original body if the client
+accepts identity, or returns 503 if encoding is required.
+ASGI server buffers, model allocations, and workers finishing cancelled jobs
+also contribute to process memory. The codecs run outside
 Python's GIL. The runtime joins blocking workers before the interpreter
 finalizes. With a pre-fork server, invoke the codecs in the workers after the
 fork.
