@@ -100,8 +100,9 @@ def test_request_errors(encoding, kind, status):
 
 def test_request_encoding_and_wire_limit():
     async def run():
+        limit = 12
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=starlette_app(max_compressed_size=12)),
+            transport=httpx.ASGITransport(app=starlette_app(max_compressed_size=limit)),
             base_url="http://test",
         ) as client:
             for coding in ("deflate", "gzip, br"):
@@ -110,10 +111,17 @@ def test_request_encoding_and_wire_limit():
                 )
                 assert result.status_code == 415
                 assert result.headers["accept-encoding"] == "zstd, br, gzip"
-            result = await client.post(
-                "/", content=gzip.compress(DATA), headers={"Content-Encoding": "gzip"}
-            )
-            assert result.status_code == 413
+            encoded = gzip.compress(DATA)
+
+            async def chunks():
+                for offset in range(0, len(encoded), limit):
+                    yield encoded[offset : offset + limit]
+
+            for body in (encoded, chunks()):
+                result = await client.post(
+                    "/", content=body, headers={"Content-Encoding": "gzip"}
+                )
+                assert result.status_code == 413
 
     asyncio.run(run())
 

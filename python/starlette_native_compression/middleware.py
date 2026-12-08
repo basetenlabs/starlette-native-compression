@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import threading
 from collections.abc import Awaitable, Callable, Sequence
+from io import BytesIO
 from typing import Any
 
 from . import _native
@@ -113,19 +114,26 @@ class _WireLimitExceeded(Exception):
 
 
 async def _read_encoded_body(receive: Receive, limit: int) -> bytes | None:
-    chunks = bytearray()
+    buffer = None
+    size = 0
     while True:
         message = await receive()
         if message["type"] == "http.disconnect":
             return None
         chunk = message.get("body", b"")
-        if len(chunk) > limit - len(chunks):
+        chunk_size = len(chunk)
+        if chunk_size > limit - size:
             raise _WireLimitExceeded
-        if not message.get("more_body", False) and not chunks:
-            return bytes(chunk)
-        chunks.extend(chunk)
-        if not message.get("more_body", False):
-            return bytes(chunks)
+        more = message.get("more_body", False)
+        if buffer is None:
+            if not more:
+                return bytes(chunk)
+            if not chunk_size:
+                continue
+            buffer = BytesIO()
+        size += buffer.write(chunk)
+        if not more:
+            return buffer.getvalue()
 
 
 class CompressionMiddleware:
