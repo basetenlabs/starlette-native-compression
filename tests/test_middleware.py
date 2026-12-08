@@ -1,0 +1,247 @@
+import asyncio
+import gzip
+import subprocess
+import sys
+from pathlib import Path
+
+import brotli
+import httpx
+import pytest
+import zstandard
+from fastapi import FastAPI
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, StreamingResponse
+from starlette.routing import Route
+from starlette_native_compression import CompressionMiddleware
+
+DATA = b"Starlette and FastAPI can share an ASGI middleware. " * 32
+CODECS = {
+    "gzip": (gzip.compress, gzip.decompress),
+    "br": (brotli.compress, brotli.decompress),
+    "zstd": (
+        lambda data: zstandard.ZstdCompressor().compress(data),
+        lambda data: zstandard.ZstdDecompressor().stream_reader(data).read(),
+    ),
+}
+
+
+def starlette_app(**kwargs):
+    async def echo(request):
+        assert "content-encoding" not in request.headers
+        body = await request.body()
+        assert request.headers["content-length"] == str(len(body))
+        return PlainTextResponse(body, headers={"Vary": "Origin", "ETag": '"plain"'})
+
+    app = Starlette(routes=[Route("/", echo, methods=["POST"])])
+    app.add_middleware(CompressionMiddleware, **kwargs)
+    return app
+
+
+@pytest.mark.parametrize("encoding", CODECS)
+def test_compressed_request_and_response(encoding):
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=starlette_app()), base_url="http://test"
+        ) as client:
+            compress, _ = CODECS[encoding]
+            encoded = compress(DATA)
+
+            async def chunks():
+                yield encoded[:5]
+                yield encoded[5:]
+
+            result = await client.post(
+                "/",
+                content=chunks(),
+                headers={
+                    "Content-Encoding": encoding.upper(),
+                    "Accept-Encoding": encoding,
+                },
+            )
+            assert result.status_code == 200
+            assert result.content == DATA
+            assert result.headers["content-encoding"] == encoding
+            assert set(result.headers["vary"].lower().split(", ")) == {
+                "origin",
+                "accept-encoding",
+            }
+            assert "etag" not in result.headers
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("encoding", CODECS)
+@pytest.mark.parametrize(
+    "kind,status", [("bad", 400), ("over_limit", 413), ("truncated", 400)]
+)
+def test_request_errors(encoding, kind, status):
+    async def run():
+        compress, _ = CODECS[encoding]
+        if kind == "bad":
+            encoded = b"invalid"
+        elif kind == "truncated":
+            encoded = compress(DATA)[:-1]
+        else:
+            encoded = compress(DATA)
+        options = {"max_decoded_size": 10} if kind == "over_limit" else {}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=starlette_app(**options)),
+            base_url="http://test",
+        ) as client:
+            result = await client.post(
+                "/", content=encoded, headers={"Content-Encoding": encoding}
+            )
+            assert result.status_code == status
+
+    asyncio.run(run())
+
+
+def test_request_encoding_and_wire_limit():
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=starlette_app(max_compressed_size=12)),
+            base_url="http://test",
+        ) as client:
+            for coding in ("deflate", "gzip, br"):
+                result = await client.post(
+                    "/", content=DATA, headers={"Content-Encoding": coding}
+                )
+                assert result.status_code == 415
+                assert result.headers["accept-encoding"] == "zstd, br, gzip"
+            result = await client.post(
+                "/", content=gzip.compress(DATA), headers={"Content-Encoding": "gzip"}
+            )
+            assert result.status_code == 413
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "accept,expected,status",
+    [
+        ("gzip;q=0.9, zstd;q=0.2", "gzip", 200),
+        ("gzip;q=0, *;q=0.5", "zstd", 200),
+        ("gzip;q=0.5, identity;q=1", None, 200),
+        ("gzip;q=0, zstd;q=0, br;q=0", None, 200),
+        ("gzip;q=2", None, 200),
+        ("", None, 200),
+        ("*;q=0", None, 406),
+        ("*;q=0, identity;q=1", None, 200),
+    ],
+)
+def test_negotiation(accept, expected, status):
+    async def run():
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=starlette_app()),
+                base_url="http://test",
+            ) as client,
+            client.stream(
+                "POST", "/", content=DATA, headers={"Accept-Encoding": accept}
+            ) as response,
+        ):
+            assert response.status_code == status
+            assert response.headers.get("content-encoding") == expected
+            assert "accept-encoding" in response.headers["vary"].lower()
+            wire = b"".join([chunk async for chunk in response.aiter_raw()])
+            assert len(wire) == int(response.headers["content-length"])
+            if expected:
+                _, decompress = CODECS[expected]
+                assert decompress(wire) == DATA
+            elif status == 200:
+                assert wire == DATA
+                assert response.headers["etag"] == '"plain"'
+
+    asyncio.run(run())
+
+
+def test_fastapi_request_only():
+    app = FastAPI()
+    app.add_middleware(CompressionMiddleware, compress_responses=False)
+
+    @app.post("/")
+    async def echo(payload: dict[str, str]):
+        return payload
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            result = await client.post(
+                "/",
+                content=gzip.compress(b'{"message":"hello"}'),
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Encoding": "gzip",
+                    "Accept-Encoding": "gzip",
+                },
+            )
+            assert result.status_code == 200
+            assert result.json() == {"message": "hello"}
+            assert "content-encoding" not in result.headers
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "headers,status,streaming",
+    [
+        ({"Content-Encoding": "gzip"}, 200, False),
+        ({"Cache-Control": "no-transform"}, 200, False),
+        ({"Content-Digest": "sha-256=:AAAA:"}, 200, False),
+        ({"Content-Range": "bytes 0-10/100"}, 206, False),
+        ({"Content-Type": "text/event-stream; charset=utf-8"}, 200, False),
+        ({}, 200, True),
+    ],
+)
+def test_response_passthrough(headers, status, streaming):
+    async def endpoint(request: Request):
+        if streaming:
+            return StreamingResponse(iter([DATA[:20], DATA[20:]]), headers=headers)
+        return PlainTextResponse(DATA, status_code=status, headers=headers)
+
+    app = Starlette(routes=[Route("/", endpoint)])
+    app.add_middleware(CompressionMiddleware, min_response_size=0)
+
+    async def run():
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client,
+            client.stream("GET", "/", headers={"Accept-Encoding": "br"}) as response,
+        ):
+            assert response.status_code == status
+            assert response.headers.get("content-encoding") == headers.get(
+                "Content-Encoding"
+            )
+            assert b"".join([chunk async for chunk in response.aiter_raw()]) == DATA
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="uses Linux thread accounting"
+)
+def test_runtime_starts_on_first_use():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """import asyncio
+from pathlib import Path
+
+from starlette_native_compression import _native
+
+assert len(list(Path('/proc/self/task').iterdir())) == 1
+
+async def main():
+    assert await _native.compress(b'data', 'gzip')
+    assert len(list(Path('/proc/self/task').iterdir())) > 1
+
+asyncio.run(main())
+""",
+        ],
+        cwd=Path(__file__).parent,
+        check=True,
+    )

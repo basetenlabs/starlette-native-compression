@@ -1,0 +1,28 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "starlette-native-compression"
+version = "0.1.0"
+description = "Async ASGI request decompression and response compression using Rust"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{name = "Michael Feil"}]
+classifiers = [
+    "Framework :: FastAPI",
+    "Framework :: Starlette",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+]
+
+[project.urls]
+Repository = "https://github.com/michaelfeil/starlette-native-compression"
+Issues = "https://github.com/michaelfeil/starlette-native-compression/issues"
+
+[tool.maturin]
+locked = true
+python-source = "python"
+module-name = "starlette_native_compression._native"

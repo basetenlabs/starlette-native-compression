@@ -1,0 +1,77 @@
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to publish (for example, v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish release assets
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/starlette-native-compression
+    steps:
+      - name: Validate tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a final release tag like v0.1.0, got: $TAG"
+            exit 1
+          fi
+      - name: Download GitHub release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$TAG" --dir dist --pattern '*.whl' --pattern '*.tar.gz' --clobber
+      - name: Verify release asset versions
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/*)
+          python3 - "$TAG" "${assets[@]}" <<'PY'
+          import os
+          import re
+          import sys
+
+          tag = sys.argv[1]
+          version = tag.removeprefix("v")
+          files = [os.path.basename(path) for path in sys.argv[2:]]
+          if not files:
+              sys.exit("no release assets found")
+
+          name = re.compile(
+              rf"^starlette[_-]native[_-]compression-{re.escape(version)}(?:-.*)?\.(?:whl|tar\.gz)$"
+          )
+          invalid = sorted(file for file in files if not name.match(file))
+          if invalid:
+              sys.exit(f"asset names do not match {tag}: {invalid}")
+          if not any(file.endswith(".whl") for file in files):
+              sys.exit("no wheel assets found")
+          if not any(file.endswith(".tar.gz") for file in files):
+              sys.exit("no sdist asset found")
+
+          print(f"Verified {tag} release assets:")
+          for file in sorted(files):
+              print(f"  {file}")
+          PY
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist

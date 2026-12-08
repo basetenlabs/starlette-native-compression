@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import re
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
+
+from . import _native
+
+Message = dict[str, Any]
+Receive = Callable[[], Awaitable[Message]]
+Send = Callable[[Message], Awaitable[None]]
+ASGIApp = Callable[[Message, Receive, Send], Awaitable[None]]
+Headers = list[tuple[bytes, bytes]]
+
+_CODECS = ("zstd", "br", "gzip")
+_QVALUE = re.compile(rb"q\s*=\s*(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)", re.IGNORECASE)
+_TRANSFORM_HEADERS = {b"content-length", b"etag", b"accept-ranges"}
+_SKIP_HEADERS = {
+    b"content-encoding",
+    b"content-range",
+    b"content-md5",
+    b"content-digest",
+    b"repr-digest",
+}
+
+
+def _header_values(headers: Headers, name: bytes) -> list[bytes]:
+    return [value for key, value in headers if key.lower() == name]
+
+
+def _tokens(headers: Headers, name: bytes) -> list[bytes]:
+    return [
+        part.strip().lower()
+        for value in _header_values(headers, name)
+        for part in value.split(b",")
+    ]
+
+
+def _negotiate(headers: Headers, encodings: tuple[str, ...]) -> tuple[str | None, bool]:
+    qualities: dict[bytes, float] = {}
+    for item in _tokens(headers, b"accept-encoding"):
+        coding, separator, parameters = item.partition(b";")
+        match = _QVALUE.fullmatch(parameters.strip())
+        quality = float(match[1]) if match else float(not separator)
+        coding = coding.strip()
+        qualities[coding] = max(quality, qualities.get(coding, 0.0))
+
+    wildcard = qualities.get(b"*", 0.0)
+    identity = qualities.get(b"identity", 1.0 if qualities.get(b"*") != 0 else 0.0)
+    selected = None
+    # Implicit identity is a fallback. Explicit identity can outrank a codec.
+    best = qualities.get(b"identity", 0.0)
+    for encoding in encodings:
+        quality = qualities.get(encoding.encode("ascii"), wildcard)
+        if quality > best or (quality > 0 and quality == best and selected is None):
+            selected, best = encoding, quality
+    return selected, identity > 0
+
+
+def _vary(headers: Headers) -> Headers:
+    vary = _tokens(headers, b"vary")
+    if b"accept-encoding" in vary or b"*" in vary:
+        return headers
+    return [*headers, (b"vary", b"Accept-Encoding")]
+
+
+async def _plain_error(
+    send: Send, status: int, body: bytes, headers: Headers | None = None
+) -> None:
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"text/plain; charset=utf-8"),
+                (b"content-length", str(len(body)).encode("ascii")),
+                *(headers or []),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+class CompressionMiddleware:
+    """Decode compressed HTTP requests and negotiate compression for HTTP responses."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        encodings: Sequence[str] = _CODECS,
+        decompress_requests: bool = True,
+        compress_responses: bool = True,
+        max_compressed_size: int = 16 * 1024 * 1024,
+        max_decoded_size: int = 64 * 1024 * 1024,
+        min_response_size: int = 1024,
+    ) -> None:
+        self.app = app
+        self.encodings = tuple(encodings)
+        if not self.encodings or any(
+            encoding not in _CODECS for encoding in self.encodings
+        ):
+            raise ValueError("encodings must contain gzip, zstd, or br")
+        if max_compressed_size <= 0 or max_decoded_size <= 0 or min_response_size < 0:
+            raise ValueError(
+                "request limits must be positive and min_response_size nonnegative"
+            )
+        self.decompress_requests = decompress_requests
+        self.compress_responses = compress_responses
+        self.max_compressed_size = max_compressed_size
+        self.max_decoded_size = max_decoded_size
+        self.min_response_size = min_response_size
+
+    async def __call__(self, scope: Message, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        if self.decompress_requests:
+            codings = _tokens(scope.get("headers", []), b"content-encoding")
+            if codings and codings != [b"identity"]:
+                await self._decode_request(scope, receive, send, codings)
+                return
+
+        await self._call_app(scope, receive, send)
+
+    async def _decode_request(
+        self, scope: Message, receive: Receive, send: Send, codings: list[bytes]
+    ) -> None:
+        encoding = next(
+            (codec for codec in self.encodings if codings == [codec.encode("ascii")]),
+            None,
+        )
+        if encoding is None:
+            accepted = ", ".join(self.encodings).encode("ascii")
+            await _plain_error(
+                send,
+                415,
+                b"Unsupported request Content-Encoding",
+                [(b"accept-encoding", accepted)],
+            )
+            return
+
+        encoded = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(encoded) + len(chunk) > self.max_compressed_size:
+                await _plain_error(send, 413, b"Compressed request body too large")
+                return
+            encoded.extend(chunk)
+            if not message.get("more_body", False):
+                break
+
+        try:
+            decoding = _native.decompress(
+                bytes(encoded), encoding, self.max_decoded_size
+            )
+            del encoded, message, chunk
+            body = await decoding
+        except _native.OutputLimitExceeded:
+            await _plain_error(send, 413, b"Decoded request body too large")
+            return
+        except _native.DecodeError:
+            await _plain_error(send, 400, b"Invalid compressed request body")
+            return
+
+        headers = [
+            (name, value)
+            for name, value in scope.get("headers", [])
+            if name.lower() not in {b"content-encoding", b"content-length"}
+        ]
+        headers.append((b"content-length", str(len(body)).encode("ascii")))
+        delivered = False
+
+        async def receive_decoded() -> Message:
+            nonlocal delivered
+            if delivered:
+                return await receive()
+            delivered = True
+            return {"type": "http.request", "body": body}
+
+        await self._call_app({**scope, "headers": headers}, receive_decoded, send)
+
+    async def _call_app(self, scope: Message, receive: Receive, send: Send) -> None:
+        if not self.compress_responses or scope["method"] == "HEAD":
+            await self.app(scope, receive, send)
+            return
+
+        encoding, identity_allowed = _negotiate(
+            scope.get("headers", []), self.encodings
+        )
+        start: Message | None = None
+
+        async def send_encoded(message: Message) -> None:
+            nonlocal start
+            if message["type"] == "http.response.start" and _eligible(message):
+                start = message
+                return
+
+            if start is None:
+                await send(message)
+                return
+
+            if message["type"] not in {
+                "http.response.body",
+                "http.response.pathsend",
+                "http.response.zerocopysend",
+            }:
+                await send(message)
+                return
+
+            head, start = start, None
+            body = message.get("body", b"")
+            if (
+                message["type"] != "http.response.body"
+                or message.get("more_body")
+                or not body
+            ):
+                await send(head)
+                await send(message)
+                return
+
+            headers = _vary(head.get("headers", []))
+            if encoding is None and not identity_allowed:
+                await _plain_error(
+                    send,
+                    406,
+                    b"No acceptable response encoding",
+                    [(b"vary", b"Accept-Encoding")],
+                )
+                return
+            if encoding is not None and (
+                len(body) >= self.min_response_size or not identity_allowed
+            ):
+                body = await _native.compress(body, encoding)
+                headers = [
+                    (key, value)
+                    for key, value in headers
+                    if key.lower() not in _TRANSFORM_HEADERS
+                ]
+                headers.extend(
+                    [
+                        (b"content-encoding", encoding.encode("ascii")),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ]
+                )
+                message = {**message, "body": body}
+            await send({**head, "headers": headers})
+            await send(message)
+
+        await self.app(scope, receive, send_encoded)
+
+
+def _eligible(message: Message) -> bool:
+    status = message["status"]
+    if status < 200 or status in {204, 205, 206, 304} or message.get("trailers"):
+        return False
+    headers = message.get("headers", [])
+    if any(name.lower() in _SKIP_HEADERS for name, _ in headers):
+        return False
+    if b"no-transform" in _tokens(headers, b"cache-control"):
+        return False
+    return not any(
+        value.partition(b";")[0].strip().lower() == b"text/event-stream"
+        for value in _header_values(headers, b"content-type")
+    )
