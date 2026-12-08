@@ -74,8 +74,9 @@ Each middleware instance admits up to 16 compressed requests and 16 response
 compressions at a time. Set `max_in_flight` to tune each limit for the process
 memory budget. A compressed request takes a slot before the middleware reads
 its body and keeps it until the app returns. At capacity it returns 503.
-For a buffered response at capacity it sends the original body if the client
-accepts identity, or returns 503 if encoding is required.
+A compressed response keeps its slot until its final ASGI send returns.
+When all response slots are in use, the middleware sends the original body
+if the client accepts identity or returns 503 if encoding is required.
 ASGI server buffers, model allocations, and workers finishing cancelled jobs
 also contribute to process memory. The codecs run outside
 Python's GIL. The runtime joins blocking workers before the interpreter

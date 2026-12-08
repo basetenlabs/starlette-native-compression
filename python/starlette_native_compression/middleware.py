@@ -288,20 +288,22 @@ class CompressionMiddleware:
                     return
                 try:
                     body = await _native.compress(body, encoding)
+                    headers = [
+                        (key, value)
+                        for key, value in headers
+                        if key.lower() not in _TRANSFORM_HEADERS
+                    ]
+                    headers.extend(
+                        [
+                            (b"content-encoding", encoding.encode("ascii")),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                        ]
+                    )
+                    await send({**head, "headers": headers})
+                    await send({**message, "body": body})
                 finally:
                     self._response_slots.release()
-                headers = [
-                    (key, value)
-                    for key, value in headers
-                    if key.lower() not in _TRANSFORM_HEADERS
-                ]
-                headers.extend(
-                    [
-                        (b"content-encoding", encoding.encode("ascii")),
-                        (b"content-length", str(len(body)).encode("ascii")),
-                    ]
-                )
-                message = {**message, "body": body}
+                return
             await send({**head, "headers": headers})
             await send(message)
 

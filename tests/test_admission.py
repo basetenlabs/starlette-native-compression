@@ -92,3 +92,49 @@ def test_response_overload_respects_identity_and_recovers(monkeypatch):
         assert gzip.decompress(body["body"]) == b"sample"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("finish", ["complete", "cancel", "send_error"])
+def test_response_admission_lasts_through_send(finish):
+    async def run():
+        sending, resume = asyncio.Event(), asyncio.Event()
+
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"example"})
+
+        async def slow_send(message):
+            if message["type"] == "http.response.body":
+                sending.set()
+                await resume.wait()
+                if finish == "send_error":
+                    raise OSError("connection closed")
+
+        middleware = CompressionMiddleware(app, min_response_size=0, max_in_flight=1)
+        headers = [(b"accept-encoding", b"gzip")]
+        first = asyncio.create_task(
+            middleware(
+                {"type": "http", "method": "GET", "headers": headers}, None, slow_send
+            )
+        )
+        await asyncio.wait_for(sending.wait(), 2)
+        head, body = await exchange(middleware, headers, None)
+        assert head["status"] == 200 and body["body"] == b"example"
+        only_gzip = [(b"accept-encoding", b"gzip, identity;q=0")]
+        assert (await exchange(middleware, only_gzip, None))[0]["status"] == 503
+        if finish == "cancel":
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        else:
+            resume.set()
+            if finish == "send_error":
+                with pytest.raises(OSError):
+                    await first
+            else:
+                await first
+        head, body = await exchange(middleware, headers, None)
+        assert (b"content-encoding", b"gzip") in head["headers"]
+        assert gzip.decompress(body["body"]) == b"example"
+
+    asyncio.run(run())
