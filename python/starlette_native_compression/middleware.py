@@ -338,8 +338,9 @@ class CompressionMiddleware:
                             (b"content-length", str(len(body)).encode("ascii")),
                         ]
                     )
+                    message = {**message, "body": body}
                     await send({**head, "headers": headers})
-                    await send({**message, "body": body})
+                    await send(message)
                 finally:
                     self._response_slots.release()
                 return
