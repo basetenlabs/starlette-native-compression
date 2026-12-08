@@ -14,35 +14,50 @@ concurrency:
 
 jobs:
   wheels:
-    name: Wheel ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    name: Wheel ${{ matrix.platform.target }} (${{ matrix.abi.tag }})
+    runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        platform:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             manylinux: auto
+            build_python: python3.12
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             manylinux: auto
+            build_python: python3.12
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            build_python: python3.12
           - os: macos-15
             target: aarch64-apple-darwin
+            build_python: python3.12
           - os: windows-2025
             target: x86_64-pc-windows-msvc
+            build_python: python
+        abi:
+          - tag: cp39-abi3
+            feature: abi3-py39
+            test_python: '3.9'
+          - tag: cp310-abi3
+            feature: abi3-py310
+            test_python: '3.10'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.10'
-      - name: Build wheel
+          python-version: '3.12'
+      - name: Build ${{ matrix.abi.tag }} wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
-          target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux || '' }}
-          args: --release --out dist
+          target: ${{ matrix.platform.target }}
+          manylinux: ${{ matrix.platform.manylinux || '' }}
+          args: --release --out dist -i ${{ matrix.platform.build_python }} --features ${{ matrix.abi.feature }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.abi.test_python }}
       - name: Install built wheel and test dependencies
         shell: bash
         run: |
@@ -53,7 +68,7 @@ jobs:
       - name: Upload wheel artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: wheel-${{ matrix.target }}
+          name: wheel-${{ matrix.platform.target }}-${{ matrix.abi.tag }}
           path: dist/*.whl
           if-no-files-found: error
 
@@ -128,13 +143,19 @@ jobs:
               "macOS arm64": lambda file: "macosx" in file and "arm64" in file,
               "Windows x86_64": lambda file: "win_amd64" in file,
           }
-          missing = [
-              label
+          abi_tags = ("cp39-abi3", "cp310-abi3")
+          expected = {
+              (label, abi) for label in platforms for abi in abi_tags
+          }
+          found = {
+              (label, abi)
               for label, matches in platforms.items()
-              if not any(matches(wheel) for wheel in wheels)
-          ]
+              for abi in abi_tags
+              if any(abi in wheel and matches(wheel) for wheel in wheels)
+          }
+          missing = sorted(expected - found)
           if missing:
-              sys.exit(f"missing wheel platforms: {missing}")
+              sys.exit(f"missing wheel platform/ABI coverage: {missing}")
           if len(sdists) != 1:
               sys.exit(f"expected exactly one sdist, found {len(sdists)}")
 

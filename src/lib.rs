@@ -5,6 +5,7 @@ use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 use tokio::sync::Semaphore;
 
@@ -71,7 +72,7 @@ impl Encoding {
                 writer.write_all(input)?;
                 writer.finish()
             }
-            Self::Zstd => zstd::stream::encode_all(input, 3),
+            Self::Zstd => zstd::bulk::compress(input, 3),
             Self::Brotli => {
                 let mut output = Vec::new();
                 brotli::BrotliCompress(
@@ -137,45 +138,40 @@ fn read_limited(
 #[pyfunction]
 fn compress<'py>(
     py: Python<'py>,
-    input: Py<PyBytes>,
+    input: Bound<'py, PyBytes>,
     encoding: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let encoding = Encoding::parse(encoding)?;
+    let input = PyBackedBytes::from(input);
     future_into_py(py, async move {
-        let result = run_codec(codec_slots(), move || {
-            let bytes = Python::attach(|py| input.as_bytes(py));
-            encoding.encode(bytes)
-        })
-        .await?
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-        Ok(Python::attach(|py| PyBytes::new(py, &result).unbind()))
+        // The bridge converts the Vec into Python bytes while delivering the result.
+        run_codec(codec_slots(), move || encoding.encode(&input))
+            .await?
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     })
 }
 
 #[pyfunction]
 fn decompress<'py>(
     py: Python<'py>,
-    input: Py<PyBytes>,
+    input: Bound<'py, PyBytes>,
     encoding: &str,
     limit: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
     let encoding = Encoding::parse(encoding)?;
-    if input.as_bytes(py).is_empty() {
+    if input.as_bytes().is_empty() {
         return Err(DecodeError::new_err("empty encoded body"));
     }
+    let input = PyBackedBytes::from(input);
     future_into_py(py, async move {
-        let result = run_codec(codec_slots(), move || {
-            let bytes = Python::attach(|py| input.as_bytes(py));
-            encoding.decode(bytes, limit)
-        })
-        .await?
-        .map_err(|error| match error {
-            DecodeFailure::Invalid(error) => DecodeError::new_err(error.to_string()),
-            DecodeFailure::LimitExceeded => {
-                OutputLimitExceeded::new_err("decoded body exceeds limit")
-            }
-        })?;
-        Ok(Python::attach(|py| PyBytes::new(py, &result).unbind()))
+        run_codec(codec_slots(), move || encoding.decode(&input, limit))
+            .await?
+            .map_err(|error| match error {
+                DecodeFailure::Invalid(error) => DecodeError::new_err(error.to_string()),
+                DecodeFailure::LimitExceeded => {
+                    OutputLimitExceeded::new_err("decoded body exceeds limit")
+                }
+            })
     })
 }
 

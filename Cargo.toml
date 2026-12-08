@@ -1,6 +1,6 @@
 [package]
 name = "starlette-native-compression"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 
@@ -8,10 +8,14 @@ license = "MIT"
 name = "_native"
 crate-type = ["cdylib"]
 
+[features]
+abi3-py39 = ["pyo3/abi3-py39"]
+abi3-py310 = ["pyo3/abi3-py310"]
+
 [dependencies]
 brotli = "9"
 flate2 = "1"
-pyo3 = { version = "0.30", features = ["abi3-py310"] }
+pyo3 = "0.30"
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 zstd = "0.13"

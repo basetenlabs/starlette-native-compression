@@ -8,7 +8,9 @@ same middleware to a Starlette or FastAPI app.
 pip install starlette-native-compression
 ```
 
-Wheels are also available from [GitHub Releases](https://github.com/michaelfeil/starlette-native-compression/releases).
+CPython 3.9 uses a `cp39-abi3` wheel. CPython 3.10 and newer select the
+`cp310-abi3` wheel on supported platforms. Wheels are also available from
+[GitHub Releases](https://github.com/michaelfeil/starlette-native-compression/releases).
 
 ```python
 from fastapi import FastAPI
@@ -55,7 +57,7 @@ carry a digest or specify `Cache-Control: no-transform` also pass through.
 
 ## Runtime
 
-The package targets CPython 3.10+ on an `asyncio` event loop. The PyO3 extension
+The package targets CPython 3.9+ on an `asyncio` event loop. The PyO3 extension
 uses `pyo3-async-runtimes` to expose Python awaitables. Tokio starts lazily in
 each process when the first codec call runs. Starting in v0.1.2, a lazy
 semaphore shared by compression and decompression admits up to eight codec
@@ -94,6 +96,26 @@ Timer lag measures scheduling delay for a 1 ms callback. GIL occupancy is
 the share of profiler samples with a visible GIL holder. Header sizes affect
 ASGI handling. The codec compresses the body, and socket I/O is outside
 the benchmark. [GIL sampling method](https://github.com/benfred/py-spy#how-does-gil-detection-work)
+
+### v0.1.3 follow-up
+
+The v0.1.3 build borrows immutable Python input bytes in the worker and
+converts codec output to Python bytes when the bridge delivers it. Zstandard
+compression uses a one-shot encoder for the buffered body.
+
+A paired rerun with the same workload, 16 concurrent requests, and five
+trials of 640 requests gave these results on the Python 3.10+ ABI.
+
+| Response body / headers | Responses/s in v0.1.2 | Responses/s in v0.1.3 | Change |
+| --- | ---: | ---: | ---: |
+| 4.1 KiB / 176 B | 32,426 | 50,273 | +55% |
+| 4.1 KiB / 32.5 KiB | 24,414 | 33,421 | +37% |
+| 539 KiB / 178 B | 5,184 | 5,681 | +10% |
+| 539 KiB / 32.5 KiB | 5,062 | 5,753 | +14% |
+
+The small fixture grew from 1,367 to 1,406 compressed bytes. The large
+fixture grew by three bytes. The p95 timer lag varied by case, rising
+from 0.16 ms to 0.31 ms for the small body with large headers.
 
 ## Development
 
