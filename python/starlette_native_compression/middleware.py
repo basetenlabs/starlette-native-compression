@@ -331,16 +331,19 @@ class CompressionMiddleware:
                     return
                 try:
                     body = await _native.compress(body, encoding)
+                    headers = _without_transform_headers(headers)
+                    headers.extend(
+                        [
+                            (b"content-encoding", encoding.encode("ascii")),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                        ]
+                    )
+                    message = {**message, "body": body}
+                    await send({**head, "headers": headers})
+                    await send(message)
                 finally:
                     self._response_slots.release()
-                headers = _without_transform_headers(headers)
-                headers.extend(
-                    [
-                        (b"content-encoding", encoding.encode("ascii")),
-                        (b"content-length", str(len(body)).encode("ascii")),
-                    ]
-                )
-                message = {**message, "body": body}
+                return
             await send({**head, "headers": headers})
             await send({**message, "body": b""} if head_request else message)
 
