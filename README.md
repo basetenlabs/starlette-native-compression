@@ -25,6 +25,19 @@ For Starlette, use the same `add_middleware` call on a
 decompression, pass `compress_responses=False`. To enable only response
 compression, pass `decompress_requests=False`.
 
+### Starlette compatibility
+
+The middleware uses ASGI directly and leaves Starlette and FastAPI version
+selection to your application. With `starlette-native-compression` 0.1.5,
+smoke tests through FastAPI covered gzip request decompression, gzip response
+compression, and HEAD response headers on these Starlette versions.
+
+| Python | Starlette versions tested |
+| --- | --- |
+| 3.9 | `0.14.2`, `0.27.0`, `0.38.6`, `0.47.3`, `0.49.3` |
+| 3.10 | `1.7.0` |
+| 3.12 and 3.14 | `1.10.0` |
+
 ## Request decompression
 
 Set `Content-Encoding` to `gzip`, `zstd`, or `br` when sending a compressed
