@@ -59,10 +59,9 @@ carry a digest or specify `Cache-Control: no-transform` also pass through.
 
 The package targets CPython 3.9+ on an `asyncio` event loop. The PyO3 extension
 uses `pyo3-async-runtimes` to expose Python awaitables. Tokio starts lazily in
-each process when the first codec call runs. Starting in v0.1.2, a lazy
-semaphore shared by compression and decompression admits up to eight codec
-jobs per process, limited by the available CPU count. Calls waiting for a
-slot can be cancelled.
+each process when the first codec call runs. A lazy semaphore shared by
+compression and decompression admits up to eight codec jobs per process,
+limited by the available CPU count. Calls waiting for a slot can be cancelled.
 Once a job has been submitted, it holds its slot until the worker exits.
 Waiting calls still hold their input bytes in memory. The codecs run outside
 Python's GIL. The runtime joins blocking workers before the interpreter
@@ -71,51 +70,35 @@ fork.
 
 ## Zstandard benchmark
 
-This benchmark compared the v0.1.2 Tokio path with `asyncio.to_thread` and
-Python's native `zstandard` binding behind the same Starlette middleware.
-Both used Zstandard 1.6.0 at level 3, with eight warmed worker threads on an
-AMD EPYC 9575F host running CPython 3.12. The driver ran in-process with
-16 concurrent requests per trial, four trials, and 640 requests per trial.
+The benchmark swaps the compression call in the same Starlette middleware
+between the published `cp310-abi3` wheel and `asyncio.to_thread` with Python's
+native `zstandard` binding. Both use Zstandard 1.6.0 at level 3 and eight
+warmed compression workers. The in-process benchmark runs on CPython 3.12.10
+on an AMD EPYC 9575F host, with 16 concurrent requests and five trials of
+6,400 responses per workload.
 
-Each cell shows **Tokio / Python thread pool**.
+Each cell shows **Tokio / Python thread pool**. Throughput is the median
+across trials.
 
 | Response body / headers | Responses/s | Event-loop CPU | p95 timer lag | Sampled GIL occupancy |
 | --- | ---: | ---: | ---: | ---: |
-| 4.1 KiB / 176 B | 32,514 / 34,576 | 61% / 76% | 0.12 / 0.12 ms | 45% / 66% |
-| 4.1 KiB / 32.5 KiB | 21,219 / 24,214 | 64% / 79% | 0.18 / 0.19 ms | 54% / 74% |
-| 539 KiB / 178 B | 5,235 / 6,057 | 12% / 18% | 1.33 / 0.36 ms | 11% / 16% |
-| 539 KiB / 32.5 KiB | 5,025 / 5,814 | 17% / 25% | 1.40 / 0.46 ms | 14% / 25% |
+| 4.1 KiB / 176 B | 51.6k / 34.5k | 66% / 76% | 0.18 / 0.12 ms | 67% / 75% |
+| 4.1 KiB / 32.5 KiB | 33.9k / 25.5k | 77% / 82% | 0.33 / 0.19 ms | 72% / 79% |
+| 539 KiB / 178 B | 5.79k / 6.21k | 11% / 20% | 1.38 / 0.35 ms | 29% / 32% |
+| 539 KiB / 32.5 KiB | 5.71k / 5.97k | 17% / 27% | 1.41 / 0.44 ms | 33% / 39% |
 
-Tokio used less event-loop CPU and had fewer GIL-held samples. The Python
-pool delivered about 16% more throughput and lower timer lag on large bodies
-at this concurrency. With one request in flight, both took about 1.14 ms
-median for the large body.
+Tokio handled 33–50% more responses per second on the smaller body and
+used less event-loop CPU across all four workloads. The Python pool had
+lower timer lag in all four cases and higher throughput on the larger body.
+On the same CPython 3.12 interpreter, throughput for the published
+`cp39-abi3` wheel was within 1% of the `cp310-abi3` wheel in every workload.
 
 Event-loop CPU is CPU time on the asyncio thread as a share of elapsed time.
 Timer lag measures scheduling delay for a 1 ms callback. GIL occupancy is
-the share of profiler samples with a visible GIL holder. Header sizes affect
-ASGI handling. The codec compresses the body, and socket I/O is outside
-the benchmark. [GIL sampling method](https://github.com/benfred/py-spy#how-does-gil-detection-work)
-
-### v0.1.3 follow-up
-
-The v0.1.3 build borrows immutable Python input bytes in the worker and
-converts codec output to Python bytes when the bridge delivers it. Zstandard
-compression uses a one-shot encoder for the buffered body.
-
-A paired rerun with the same workload, 16 concurrent requests, and five
-trials of 640 requests gave these results on the Python 3.10+ ABI.
-
-| Response body / headers | Responses/s in v0.1.2 | Responses/s in v0.1.3 | Change |
-| --- | ---: | ---: | ---: |
-| 4.1 KiB / 176 B | 32,426 | 50,273 | +55% |
-| 4.1 KiB / 32.5 KiB | 24,414 | 33,421 | +37% |
-| 539 KiB / 178 B | 5,184 | 5,681 | +10% |
-| 539 KiB / 32.5 KiB | 5,062 | 5,753 | +14% |
-
-The small fixture grew from 1,367 to 1,406 compressed bytes. The large
-fixture grew by three bytes. The p95 timer lag varied by case, rising
-from 0.16 ms to 0.31 ms for the small body with large headers.
+the share of ticks with a visible GIL holder in a separate three-second,
+100 Hz profiling run. Header size affects ASGI handling, and the codecs
+produced equal compressed sizes for each body.
+[GIL sampling method](https://github.com/benfred/py-spy#how-does-gil-detection-work)
 
 ## Development
 
