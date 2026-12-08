@@ -52,8 +52,12 @@ The middleware compresses single-body ASGI responses. The default minimum
 size is 1 KiB, configurable with `min_response_size`. The size threshold is
 bypassed when a client requires a supported encoding and disallows identity.
 For an eligible single-body response, the middleware returns 406 if the client
-explicitly disallows identity and offers no supported encoding. Streaming
-responses, server-sent events, file-send extensions, partial responses, and
+explicitly disallows identity and offers no supported encoding. Eligible HEAD
+responses negotiate headers without compressing a body. When the matching GET
+could be compressed, HEAD omits representation metadata it cannot determine,
+such as the compressed length.
+
+Streaming responses, server-sent events, file-send extensions, partial responses, and
 responses that already have a content encoding pass through. Once the app
 sends a body event with `more_body=True`, the middleware forwards that event
 and awaits the downstream send before the producer continues. SSE headers
