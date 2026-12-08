@@ -11,9 +11,9 @@ import zstandard
 from fastapi import FastAPI
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import PlainTextResponse, StreamingResponse
+from starlette.responses import FileResponse, PlainTextResponse, StreamingResponse
 from starlette.routing import Route
-from starlette_native_compression import CompressionMiddleware
+from starlette_native_compression import CompressionMiddleware, _native
 
 DATA = b"Starlette and FastAPI can share an ASGI middleware. " * 32
 CODECS = {
@@ -157,6 +157,95 @@ def test_negotiation(accept, expected, status):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("head_has_body", [True, False])
+@pytest.mark.parametrize(
+    "accept,body,expected",
+    [
+        ("gzip", DATA, "gzip"),
+        ("br", DATA, "br"),
+        ("zstd", DATA, "zstd"),
+        ("identity", DATA, None),
+        ("gzip", b"small", None),
+        ("gzip, identity;q=0", b"small", "gzip"),
+    ],
+)
+def test_head_metadata(monkeypatch, head_has_body, accept, body, expected):
+    compress = _native.compress
+    calls = []
+
+    def record_compression(data, encoding):
+        calls.append(encoding)
+        return compress(data, encoding)
+
+    monkeypatch.setattr(_native, "compress", record_compression)
+
+    async def endpoint(request):
+        return PlainTextResponse(
+            body if request.method != "HEAD" or head_has_body else b"",
+            headers={
+                "Content-Length": str(len(body)),
+                "ETag": '"plain"',
+                "Vary": "Origin",
+            },
+        )
+
+    app = Starlette(routes=[Route("/", endpoint)])
+    app.add_middleware(CompressionMiddleware)
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            headers = {"Accept-Encoding": accept}
+            get = await client.get("/", headers=headers)
+            head = await client.head("/", headers=headers)
+        assert get.status_code == head.status_code == 200
+        assert get.content == body
+        assert head.content == b""
+        assert head.headers["vary"] == get.headers["vary"]
+        assert "accept-encoding" in head.headers["vary"].lower()
+        assert get.headers.get("content-encoding") == expected
+        assert head.headers.get("content-encoding") == (
+            expected if head_has_body else None
+        )
+        assert calls == ([expected] if expected else [])
+        if expected:
+            assert "content-length" not in head.headers
+            assert "etag" not in head.headers
+        else:
+            assert head.headers["content-length"] == get.headers["content-length"]
+            assert head.headers["etag"] == get.headers["etag"]
+
+    asyncio.run(run())
+
+
+def test_head_does_not_infer_encoding_from_file_length(tmp_path):
+    path = tmp_path / "sample.txt"
+    path.write_bytes(DATA * 128)
+
+    async def endpoint(request):
+        return FileResponse(path)
+
+    app = Starlette(routes=[Route("/", endpoint)])
+    app.add_middleware(CompressionMiddleware)
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            headers = {"Accept-Encoding": "gzip"}
+            get = await client.get("/", headers=headers)
+            head = await client.head("/", headers=headers)
+        assert get.content == DATA * 128
+        assert head.status_code == get.status_code == 200
+        assert head.content == b""
+        assert "content-encoding" not in get.headers
+        assert "content-encoding" not in head.headers
+        assert head.headers["content-type"] == get.headers["content-type"]
+
+    asyncio.run(run())
+
+
 def test_fastapi_request_only():
     app = FastAPI()
     app.add_middleware(CompressionMiddleware, compress_responses=False)
@@ -185,6 +274,7 @@ def test_fastapi_request_only():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
 @pytest.mark.parametrize(
     "headers,status,streaming",
     [
@@ -199,7 +289,7 @@ def test_fastapi_request_only():
         ({}, 200, True),
     ],
 )
-def test_response_passthrough(headers, status, streaming):
+def test_response_passthrough(headers, status, streaming, method):
     async def endpoint(request: Request):
         if streaming:
             return StreamingResponse(iter([DATA[:20], DATA[20:]]), headers=headers)
@@ -213,13 +303,15 @@ def test_response_passthrough(headers, status, streaming):
             httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client,
-            client.stream("GET", "/", headers={"Accept-Encoding": "br"}) as response,
+            client.stream(method, "/", headers={"Accept-Encoding": "br"}) as response,
         ):
             assert response.status_code == status
             assert response.headers.get("content-encoding") == headers.get(
                 "Content-Encoding"
             )
-            assert b"".join([chunk async for chunk in response.aiter_raw()]) == DATA
+            assert b"".join([chunk async for chunk in response.aiter_raw()]) == (
+                DATA if method == "GET" else b""
+            )
 
     asyncio.run(run())
 

@@ -68,8 +68,31 @@ def _vary(headers: Headers) -> Headers:
     return [*headers, (b"vary", b"Accept-Encoding")]
 
 
+def _content_length(headers: Headers) -> int | None:
+    values = _header_values(headers, b"content-length")
+    if len(values) == 1 and values[0].isdigit():
+        try:
+            return int(values[0])
+        except ValueError:
+            pass
+    return None
+
+
+def _without_transform_headers(headers: Headers) -> Headers:
+    return [
+        (name, value)
+        for name, value in headers
+        if name.lower() not in _TRANSFORM_HEADERS
+    ]
+
+
 async def _plain_error(
-    send: Send, status: int, body: bytes, headers: Headers | None = None
+    send: Send,
+    status: int,
+    body: bytes,
+    headers: Headers | None = None,
+    *,
+    head_request: bool = False,
 ) -> None:
     await send(
         {
@@ -82,7 +105,7 @@ async def _plain_error(
             ],
         }
     )
-    await send({"type": "http.response.body", "body": body})
+    await send({"type": "http.response.body", "body": b"" if head_request else body})
 
 
 class _WireLimitExceeded(Exception):
@@ -221,10 +244,11 @@ class CompressionMiddleware:
         await self._call_app({**scope, "headers": headers}, receive_decoded, send)
 
     async def _call_app(self, scope: Message, receive: Receive, send: Send) -> None:
-        if not self.compress_responses or scope["method"] == "HEAD":
+        if not self.compress_responses:
             await self.app(scope, receive, send)
             return
 
+        head_request = scope["method"] == "HEAD"
         encoding, identity_allowed = _negotiate(
             scope.get("headers", []), self.encodings
         )
@@ -253,27 +277,46 @@ class CompressionMiddleware:
 
             head, start = start, None
             body = message.get("body", b"")
-            if (
-                message["type"] != "http.response.body"
-                or message.get("more_body")
-                or not body
-            ):
+            if message["type"] != "http.response.body" or message.get("more_body"):
                 await send(head)
                 await send(message)
                 return
 
-            headers = _vary(head.get("headers", []))
-            if encoding is None and not identity_allowed:
-                await _plain_error(
-                    send,
-                    406,
-                    b"No acceptable response encoding",
-                    [(b"vary", b"Accept-Encoding")],
-                )
+            headers = head.get("headers", [])
+            body_size = len(body)
+            if head_request and not body:
+                body_size = _content_length(headers)
+            if body_size == 0:
+                await send(head)
+                await send(message)
                 return
+
+            headers = _vary(headers)
+            if encoding is None and not identity_allowed:
+                if body:
+                    await _plain_error(
+                        send,
+                        406,
+                        b"No acceptable response encoding",
+                        [(b"vary", b"Accept-Encoding")],
+                        head_request=head_request,
+                    )
+                    return
+                headers = _without_transform_headers(headers)
             if encoding is not None and (
-                len(body) >= self.min_response_size or not identity_allowed
+                body_size is None
+                or body_size >= self.min_response_size
+                or not identity_allowed
             ):
+                if head_request:
+                    # Without a body, HEAD cannot distinguish a buffered GET
+                    # from a stream, so its content encoding is also unknown.
+                    headers = _without_transform_headers(headers)
+                    if body:
+                        headers.append((b"content-encoding", encoding.encode("ascii")))
+                    await send({**head, "headers": headers})
+                    await send({**message, "body": b""})
+                    return
                 if not self._response_slots.acquire(blocking=False):
                     if identity_allowed:
                         await send({**head, "headers": headers})
@@ -290,11 +333,7 @@ class CompressionMiddleware:
                     body = await _native.compress(body, encoding)
                 finally:
                     self._response_slots.release()
-                headers = [
-                    (key, value)
-                    for key, value in headers
-                    if key.lower() not in _TRANSFORM_HEADERS
-                ]
+                headers = _without_transform_headers(headers)
                 headers.extend(
                     [
                         (b"content-encoding", encoding.encode("ascii")),
@@ -303,7 +342,7 @@ class CompressionMiddleware:
                 )
                 message = {**message, "body": body}
             await send({**head, "headers": headers})
-            await send(message)
+            await send({**message, "body": b""} if head_request else message)
 
         await self.app(scope, receive, send_encoded)
 
