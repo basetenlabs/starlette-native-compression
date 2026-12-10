@@ -10,7 +10,7 @@ pip install starlette-native-compression
 
 CPython 3.9 uses a `cp39-abi3` wheel. CPython 3.10 and newer select the
 `cp310-abi3` wheel on supported platforms. Wheels are also available from
-[GitHub Releases](https://github.com/michaelfeil/starlette-native-compression/releases).
+[GitHub Releases](https://github.com/basetenlabs/starlette-native-compression/releases).
 
 ```python
 from fastapi import FastAPI
