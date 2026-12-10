@@ -80,7 +80,7 @@ def test_response_overload_respects_identity_and_recovers(monkeypatch, stall, er
                 entered.set()
                 await resume
 
-        async def compress(body, encoding):
+        async def compress(body, encoding, zstd_level=3):
             await pause_at("codec")
             return gzip.compress(body)
 

@@ -48,6 +48,10 @@ The middleware negotiates one encoding using `Accept-Encoding` and adds
 in both directions and set server preference for equally weighted response
 encodings. The default preference order is `("zstd", "br", "gzip")`.
 
+To set the Zstandard response compression level, use
+`app.add_middleware(CompressionMiddleware, zstd_level=1)`. The default is 3.
+Negative levels favor speed, and higher positive levels favor smaller responses.
+
 The middleware compresses single-body ASGI responses. The default minimum
 size is 1 KiB, configurable with `min_response_size`. The size threshold is
 bypassed when a client requires a supported encoding and disallows identity.
