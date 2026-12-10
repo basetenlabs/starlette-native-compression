@@ -9,6 +9,7 @@ description = "Async ASGI request decompression and response compression using R
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
+license-files = ["LICENSE", "THIRD-PARTY-NOTICES.txt"]
 authors = [{name = "Michael Feil"}]
 classifiers = [
     "Framework :: FastAPI",
@@ -18,8 +19,8 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/michaelfeil/starlette-native-compression"
-Issues = "https://github.com/michaelfeil/starlette-native-compression/issues"
+Repository = "https://github.com/basetenlabs/starlette-native-compression"
+Issues = "https://github.com/basetenlabs/starlette-native-compression/issues"
 
 [tool.maturin]
 locked = true
