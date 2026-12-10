@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing final release tag to publish (for example, v0.1.0); the tag-push Release run for the same commit must have succeeded'
+        description: 'Existing final release tag to publish (for example, v0.1.0). Run the workflow from that same tag; the tag-push Release run for its commit must have succeeded'
         required: true
         type: string
 
@@ -30,6 +30,10 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo "::error::Run this workflow from the $TAG tag (Use workflow from: $TAG), not $GITHUB_REF"
+            exit 1
+          fi
           commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq '.sha')
           runs=$(gh api "repos/$GH_REPO/actions/workflows/release.yml/runs?event=push&status=success&head_sha=$commit")
           run=$(jq -er --arg tag "$TAG" --arg sha "$commit" '
