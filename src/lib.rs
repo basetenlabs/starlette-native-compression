@@ -67,14 +67,14 @@ impl Encoding {
         }
     }
 
-    fn encode(self, mut input: &[u8]) -> io::Result<Vec<u8>> {
+    fn encode(self, mut input: &[u8], zstd_level: i32) -> io::Result<Vec<u8>> {
         match self {
             Self::Gzip => {
                 let mut writer = GzEncoder::new(Vec::new(), Compression::fast());
                 writer.write_all(input)?;
                 writer.finish()
             }
-            Self::Zstd => zstd::bulk::compress(input, 3),
+            Self::Zstd => zstd::bulk::compress(input, zstd_level),
             Self::Brotli => {
                 let mut output = Vec::new();
                 brotli::BrotliCompress(
@@ -192,17 +192,18 @@ fn read_limited(
     Ok(())
 }
 
-#[pyfunction]
+#[pyfunction(signature = (input, encoding, zstd_level=3))]
 fn compress<'py>(
     py: Python<'py>,
     input: Bound<'py, PyBytes>,
     encoding: &str,
+    zstd_level: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
     let encoding = Encoding::parse(encoding)?;
     let input = PyBackedBytes::from(input);
     future_into_py(py, async move {
         // The bridge converts the Vec into Python bytes while delivering the result.
-        run_codec(codec_slots(), move || encoding.encode(&input))
+        run_codec(codec_slots(), move || encoding.encode(&input, zstd_level))
             .await?
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     })
@@ -236,6 +237,10 @@ fn decompress<'py>(
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     runtime::register_shutdown(module.py())?;
 
+    module.add(
+        "ZSTD_LEVEL_BOUNDS",
+        zstd::compression_level_range().into_inner(),
+    )?;
     module.add("DecodeError", module.py().get_type::<DecodeError>())?;
     module.add(
         "OutputLimitExceeded",

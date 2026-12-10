@@ -142,6 +142,7 @@ class CompressionMiddleware:
         max_decoded_size: int = 64 * 1024 * 1024,
         min_response_size: int = 1024,
         max_in_flight: int = 16,
+        zstd_level: int = 3,
     ) -> None:
         self.app = app
         self.encodings = tuple(encodings)
@@ -160,8 +161,14 @@ class CompressionMiddleware:
                 "max_compressed_size, max_decoded_size, and max_in_flight must be "
                 "positive; min_response_size must be nonnegative"
             )
+        min_level, max_level = _native.ZSTD_LEVEL_BOUNDS
+        if type(zstd_level) is not int or not min_level <= zstd_level <= max_level:
+            raise ValueError(
+                f"zstd_level must be an integer from {min_level} to {max_level}"
+            )
         self.decompress_requests = decompress_requests
         self.compress_responses = compress_responses
+        self.zstd_level = zstd_level
         self.max_compressed_size = max_compressed_size
         self.max_decoded_size = max_decoded_size
         self.min_response_size = min_response_size
@@ -330,7 +337,7 @@ class CompressionMiddleware:
                     )
                     return
                 try:
-                    body = await _native.compress(body, encoding)
+                    body = await _native.compress(body, encoding, self.zstd_level)
                     headers = _without_transform_headers(headers)
                     headers.extend(
                         [

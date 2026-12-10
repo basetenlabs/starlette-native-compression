@@ -157,6 +157,46 @@ def test_negotiation(accept, expected, status):
     asyncio.run(run())
 
 
+def test_zstd_response_level():
+    payload = DATA * 128
+
+    async def response_wire(**kwargs):
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=starlette_app(**kwargs)),
+                base_url="http://test",
+            ) as client,
+            client.stream(
+                "POST", "/", content=payload, headers={"Accept-Encoding": "zstd"}
+            ) as response,
+        ):
+            assert response.headers["content-encoding"] == "zstd"
+            wire = b"".join([chunk async for chunk in response.aiter_raw()])
+            assert CODECS["zstd"][1](wire) == payload
+            return wire
+
+    async def run():
+        default = await response_wire()
+        assert await response_wire(zstd_level=3) == default
+        assert await response_wire(zstd_level=-5) != default
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "zstd_level",
+    [
+        True,
+        3.5,
+        _native.ZSTD_LEVEL_BOUNDS[0] - 1,
+        _native.ZSTD_LEVEL_BOUNDS[1] + 1,
+    ],
+)
+def test_invalid_zstd_level_rejected(zstd_level):
+    with pytest.raises(ValueError, match="zstd_level"):
+        CompressionMiddleware(Starlette(), zstd_level=zstd_level)
+
+
 @pytest.mark.parametrize("head_has_body", [True, False])
 @pytest.mark.parametrize(
     "accept,body,expected",
@@ -173,9 +213,9 @@ def test_head_metadata(monkeypatch, head_has_body, accept, body, expected):
     compress = _native.compress
     calls = []
 
-    def record_compression(data, encoding):
+    def record_compression(data, encoding, zstd_level=3):
         calls.append(encoding)
-        return compress(data, encoding)
+        return compress(data, encoding, zstd_level)
 
     monkeypatch.setattr(_native, "compress", record_compression)
 
