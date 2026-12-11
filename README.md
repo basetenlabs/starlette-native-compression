@@ -36,8 +36,8 @@ app.add_middleware(
 )
 ```
 
-Each omitted option uses `encodings`, which defaults to
-`("zstd", "br", "gzip")`.
+Both options default to `("zstd", "br", "gzip")`. To migrate an existing
+`encodings=` configuration, pass the same list to both options.
 
 ## Request decompression
 

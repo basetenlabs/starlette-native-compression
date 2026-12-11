@@ -142,9 +142,8 @@ class CompressionMiddleware:
         self,
         app: ASGIApp,
         *,
-        encodings: Sequence[str] = _CODECS,
-        request_encodings: Sequence[str] | None = None,
-        response_encodings: Sequence[str] | None = None,
+        request_encodings: Sequence[str] = _CODECS,
+        response_encodings: Sequence[str] = _CODECS,
         decompress_requests: bool = True,
         compress_responses: bool = True,
         max_compressed_size: int = 16 * 1024 * 1024,
@@ -154,16 +153,11 @@ class CompressionMiddleware:
         zstd_level: int = 3,
     ) -> None:
         self.app = app
-        self.encodings = _validate_encodings(encodings, "encodings")
-        self.request_encodings = (
-            _validate_encodings(request_encodings, "request_encodings")
-            if request_encodings is not None
-            else None
+        self.request_encodings = _validate_encodings(
+            request_encodings, "request_encodings"
         )
-        self.response_encodings = (
-            _validate_encodings(response_encodings, "response_encodings")
-            if response_encodings is not None
-            else None
+        self.response_encodings = _validate_encodings(
+            response_encodings, "response_encodings"
         )
         if (
             max_compressed_size <= 0
@@ -206,13 +200,16 @@ class CompressionMiddleware:
     async def _decode_request(
         self, scope: Message, receive: Receive, send: Send, codings: list[bytes]
     ) -> None:
-        encodings = self.request_encodings or self.encodings
         encoding = next(
-            (codec for codec in encodings if codings == [codec.encode("ascii")]),
+            (
+                codec
+                for codec in self.request_encodings
+                if codings == [codec.encode("ascii")]
+            ),
             None,
         )
         if encoding is None:
-            accepted = ", ".join(encodings).encode("ascii")
+            accepted = ", ".join(self.request_encodings).encode("ascii")
             await _plain_error(
                 send,
                 415,
@@ -273,7 +270,7 @@ class CompressionMiddleware:
 
         head_request = scope["method"] == "HEAD"
         encoding, identity_allowed = _negotiate(
-            scope.get("headers", []), self.response_encodings or self.encodings
+            scope.get("headers", []), self.response_encodings
         )
         start: Message | None = None
 

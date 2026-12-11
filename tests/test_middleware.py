@@ -165,25 +165,33 @@ def test_invalid_side_specific_encodings_rejected(argument, value):
 
 
 @pytest.mark.parametrize(
-    "request_encodings,response_encodings,request_codec,response_codec,accepted",
+    "options,request_codec,response_codec,rejected,accepted",
     [
-        (("gzip",), ("zstd", "br"), "gzip", "zstd", "gzip"),
-        (("gzip",), None, "gzip", "br", "gzip"),
-        (None, ("gzip", "zstd"), "br", "gzip", "br, gzip"),
-        (None, None, "br", "br", "br, gzip"),
+        (
+            {"request_encodings": ("gzip",), "response_encodings": ("br", "zstd")},
+            "gzip",
+            "br",
+            "zstd",
+            "gzip",
+        ),
+        ({"request_encodings": ("gzip",)}, "gzip", "zstd", "zstd", "gzip"),
+        (
+            {"response_encodings": ("gzip", "zstd")},
+            "br",
+            "gzip",
+            "deflate",
+            "zstd, br, gzip",
+        ),
+        ({}, "br", "zstd", "deflate", "zstd, br, gzip"),
     ],
 )
 def test_directional_encodings(
-    request_encodings, response_encodings, request_codec, response_codec, accepted
+    options, request_codec, response_codec, rejected, accepted
 ):
     async def run():
-        app = starlette_app(
-            encodings=("br", "gzip"),
-            request_encodings=request_encodings,
-            response_encodings=response_encodings,
-        )
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
+            transport=httpx.ASGITransport(app=starlette_app(**options)),
+            base_url="http://test",
         ) as client:
             result = await client.post(
                 "/",
@@ -199,13 +207,18 @@ def test_directional_encodings(
 
             unsupported = await client.post(
                 "/",
-                content=CODECS["zstd"][0](DATA),
-                headers={"Content-Encoding": "zstd"},
+                content=DATA,
+                headers={"Content-Encoding": rejected},
             )
             assert unsupported.status_code == 415
             assert unsupported.headers["accept-encoding"] == accepted
 
     asyncio.run(run())
+
+
+def test_shared_encodings_option_is_removed():
+    with pytest.raises(TypeError, match="encodings"):
+        CompressionMiddleware(Starlette(), encodings=("gzip",))
 
 
 def test_zstd_response_level():
