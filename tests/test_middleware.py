@@ -157,6 +157,70 @@ def test_negotiation(accept, expected, status):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("argument", ["request_encodings", "response_encodings"])
+@pytest.mark.parametrize("value", [(), ("gzip", "deflate")])
+def test_invalid_side_specific_encodings_rejected(argument, value):
+    with pytest.raises(ValueError, match=argument):
+        CompressionMiddleware(Starlette(), **{argument: value})
+
+
+@pytest.mark.parametrize(
+    "options,request_codec,response_codec,rejected,accepted",
+    [
+        (
+            {"request_encodings": ("gzip",), "response_encodings": ("br", "zstd")},
+            "gzip",
+            "br",
+            "zstd",
+            "gzip",
+        ),
+        ({"request_encodings": ("gzip",)}, "gzip", "zstd", "zstd", "gzip"),
+        (
+            {"response_encodings": ("gzip", "zstd")},
+            "br",
+            "gzip",
+            "deflate",
+            "zstd, br, gzip",
+        ),
+        ({}, "br", "zstd", "deflate", "zstd, br, gzip"),
+    ],
+)
+def test_directional_encodings(
+    options, request_codec, response_codec, rejected, accepted
+):
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=starlette_app(**options)),
+            base_url="http://test",
+        ) as client:
+            result = await client.post(
+                "/",
+                content=CODECS[request_codec][0](DATA),
+                headers={
+                    "Content-Encoding": request_codec,
+                    "Accept-Encoding": "gzip, br, zstd",
+                },
+            )
+            assert result.status_code == 200
+            assert result.content == DATA
+            assert result.headers["content-encoding"] == response_codec
+
+            unsupported = await client.post(
+                "/",
+                content=DATA,
+                headers={"Content-Encoding": rejected},
+            )
+            assert unsupported.status_code == 415
+            assert unsupported.headers["accept-encoding"] == accepted
+
+    asyncio.run(run())
+
+
+def test_shared_encodings_option_is_removed():
+    with pytest.raises(TypeError, match="encodings"):
+        CompressionMiddleware(Starlette(), encodings=("gzip",))
+
+
 def test_zstd_response_level():
     payload = DATA * 128
 
