@@ -25,6 +25,20 @@ For Starlette, use the same `add_middleware` call on a
 decompression, pass `compress_responses=False`. To enable only response
 compression, pass `decompress_requests=False`.
 
+Use `request_encodings` to choose which request codecs to accept and
+`response_encodings` to choose which response codecs to offer.
+
+```python
+app.add_middleware(
+    CompressionMiddleware,
+    request_encodings=("gzip",),
+    response_encodings=("zstd", "br"),
+)
+```
+
+Each omitted option uses `encodings`, which defaults to
+`("zstd", "br", "gzip")`.
+
 ## Request decompression
 
 Set `Content-Encoding` to `gzip`, `zstd`, or `br` when sending a compressed
@@ -44,9 +58,9 @@ perform that check before this middleware decodes it.
 ## Response compression
 
 The middleware negotiates one encoding using `Accept-Encoding` and adds
-`Vary: Accept-Encoding` to eligible responses. Use `encodings` to restrict codecs
-in both directions and set server preference for equally weighted response
-encodings. The default preference order is `("zstd", "br", "gzip")`.
+`Vary: Accept-Encoding` to eligible responses. The order of the configured
+response codecs determines server preference when the client gives them equal
+weights.
 
 To set the Zstandard response compression level, use
 `app.add_middleware(CompressionMiddleware, zstd_level=1)`. The default is 3.

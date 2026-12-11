@@ -157,6 +157,57 @@ def test_negotiation(accept, expected, status):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("argument", ["request_encodings", "response_encodings"])
+@pytest.mark.parametrize("value", [(), ("gzip", "deflate")])
+def test_invalid_side_specific_encodings_rejected(argument, value):
+    with pytest.raises(ValueError, match=argument):
+        CompressionMiddleware(Starlette(), **{argument: value})
+
+
+@pytest.mark.parametrize(
+    "request_encodings,response_encodings,request_codec,response_codec,accepted",
+    [
+        (("gzip",), ("zstd", "br"), "gzip", "zstd", "gzip"),
+        (("gzip",), None, "gzip", "br", "gzip"),
+        (None, ("gzip", "zstd"), "br", "gzip", "br, gzip"),
+        (None, None, "br", "br", "br, gzip"),
+    ],
+)
+def test_directional_encodings(
+    request_encodings, response_encodings, request_codec, response_codec, accepted
+):
+    async def run():
+        app = starlette_app(
+            encodings=("br", "gzip"),
+            request_encodings=request_encodings,
+            response_encodings=response_encodings,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            result = await client.post(
+                "/",
+                content=CODECS[request_codec][0](DATA),
+                headers={
+                    "Content-Encoding": request_codec,
+                    "Accept-Encoding": "gzip, br, zstd",
+                },
+            )
+            assert result.status_code == 200
+            assert result.content == DATA
+            assert result.headers["content-encoding"] == response_codec
+
+            unsupported = await client.post(
+                "/",
+                content=CODECS["zstd"][0](DATA),
+                headers={"Content-Encoding": "zstd"},
+            )
+            assert unsupported.status_code == 415
+            assert unsupported.headers["accept-encoding"] == accepted
+
+    asyncio.run(run())
+
+
 def test_zstd_response_level():
     payload = DATA * 128
 
