@@ -58,9 +58,9 @@ perform that check before this middleware decodes it.
 ## Response compression
 
 The middleware negotiates one encoding using `Accept-Encoding` and adds
-`Vary: Accept-Encoding` to eligible responses. The order of the configured
-response codecs determines server preference when the client gives them equal
-weights.
+`Vary: Accept-Encoding` to eligible responses and to the 304 responses that
+revalidate them. The order of the configured response codecs determines server
+preference when the client gives them equal weights.
 
 To set the Zstandard response compression level, use
 `app.add_middleware(CompressionMiddleware, zstd_level=1)`. The default is 3.

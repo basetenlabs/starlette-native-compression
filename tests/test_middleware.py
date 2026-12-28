@@ -11,7 +11,12 @@ import zstandard
 from fastapi import FastAPI
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, PlainTextResponse, StreamingResponse
+from starlette.responses import (
+    FileResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from starlette.routing import Route
 from starlette_native_compression import CompressionMiddleware, _native
 
@@ -346,6 +351,52 @@ def test_head_does_not_infer_encoding_from_file_length(tmp_path):
         assert "content-encoding" not in get.headers
         assert "content-encoding" not in head.headers
         assert head.headers["content-type"] == get.headers["content-type"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("accept", ["identity", "br"])
+@pytest.mark.parametrize(
+    "headers,vary",
+    [
+        ({}, "Accept-Encoding"),
+        ({"Vary": "Origin"}, "Origin, Accept-Encoding"),
+        ({"Vary": "accept-encoding, Origin"}, "accept-encoding, Origin"),
+        ({"Vary": "*"}, "*"),
+        ({"Vary": "Origin", "Cache-Control": "no-transform"}, "Origin"),
+    ],
+)
+def test_not_modified_preserves_vary(headers, vary, accept, method):
+    modified = "Thu, 01 Jan 2026 00:00:00 GMT"
+
+    async def endpoint(request):
+        if request.headers.get("if-modified-since") == modified:
+            return Response(status_code=304, headers=headers)
+        return PlainTextResponse(DATA, headers={"Last-Modified": modified, **headers})
+
+    app = Starlette(routes=[Route("/", endpoint)])
+    app.add_middleware(CompressionMiddleware)
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            initial = await client.request(
+                method, "/", headers={"Accept-Encoding": accept}
+            )
+            revalidated = await client.request(
+                method,
+                "/",
+                headers={
+                    "Accept-Encoding": accept,
+                    "If-Modified-Since": initial.headers["last-modified"],
+                },
+            )
+        assert (initial.status_code, revalidated.status_code) == (200, 304)
+        assert revalidated.content == b""
+        assert initial.headers["vary"] == vary
+        assert revalidated.headers["vary"] == vary
 
     asyncio.run(run())
 
