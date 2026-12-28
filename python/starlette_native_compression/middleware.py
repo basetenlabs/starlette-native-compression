@@ -276,9 +276,14 @@ class CompressionMiddleware:
 
         async def send_encoded(message: Message) -> None:
             nonlocal start
-            if message["type"] == "http.response.start" and _eligible(message):
-                start = message
-                return
+            if message["type"] == "http.response.start":
+                if _eligible(message):
+                    start = message
+                    return
+                headers = message.get("headers", [])
+                if message["status"] == 304 and _transformable(headers):
+                    # A 304 repeats the Vary field its 200 would carry.
+                    message = {**message, "headers": _vary(headers)}
 
             if start is None:
                 await send(message)
@@ -374,7 +379,10 @@ def _eligible(message: Message) -> bool:
     status = message["status"]
     if status < 200 or status in {204, 205, 206, 304} or message.get("trailers"):
         return False
-    headers = message.get("headers", [])
+    return _transformable(message.get("headers", []))
+
+
+def _transformable(headers: Headers) -> bool:
     if any(name.lower() in _SKIP_HEADERS for name, _ in headers):
         return False
     if b"no-transform" in _tokens(headers, b"cache-control"):
