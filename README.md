@@ -95,7 +95,10 @@ Once a job has been submitted, it holds its slot until the worker exits.
 Each middleware instance admits up to 16 compressed requests and 16 response
 compressions at a time. Set `max_in_flight` to tune each limit for the process
 memory budget. A compressed request takes a slot before the middleware reads
-its body and keeps it until the app returns. At capacity it returns 503.
+its body and keeps it until the app returns. If the peer disconnects while
+decompression is pending, the request slot is released and queued native
+decode work is cancelled; already-running native work retains its codec slot
+until completion. At capacity the middleware returns 503.
 A compressed response keeps its slot until its final ASGI send returns.
 When all response slots are in use, the middleware sends the original body
 if the client accepts identity or returns 503 if encoding is required.
