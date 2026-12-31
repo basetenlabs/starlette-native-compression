@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
 from collections.abc import Awaitable, Callable, Sequence
@@ -233,9 +234,27 @@ class CompressionMiddleware:
             encoded = await _read_encoded_body(receive, self.max_compressed_size)
             if encoded is None:
                 return
-            decoding = _native.decompress(encoded, encoding, self.max_decoded_size)
+            decoding = asyncio.ensure_future(
+                _native.decompress(encoded, encoding, self.max_decoded_size)
+            )
             del encoded
-            body = await decoding
+            # After collecting the full request, ASGI receive waits for a peer
+            # disconnect. Stop queued decoding promptly if the client leaves;
+            # the native worker itself owns any acquired codec permit.
+            peer = asyncio.ensure_future(receive())
+            pending_message = None
+            try:
+                await asyncio.wait((decoding, peer), return_when=asyncio.FIRST_COMPLETED)
+                if peer.done():
+                    pending_message = peer.result()
+                    if pending_message["type"] == "http.disconnect":
+                        return
+                body = await decoding
+            finally:
+                for task in (decoding, peer):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(decoding, peer, return_exceptions=True)
         except _WireLimitExceeded:
             await _plain_error(send, 413, b"Compressed request body too large")
             return
@@ -255,8 +274,11 @@ class CompressionMiddleware:
         delivered = False
 
         async def receive_decoded() -> Message:
-            nonlocal delivered
+            nonlocal delivered, pending_message
             if delivered:
+                if pending_message is not None:
+                    message, pending_message = pending_message, None
+                    return message
                 return await receive()
             delivered = True
             return {"type": "http.request", "body": body}
