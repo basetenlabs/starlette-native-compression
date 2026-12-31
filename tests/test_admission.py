@@ -119,3 +119,146 @@ def test_response_overload_respects_identity_and_recovers(monkeypatch, stall, er
         assert gzip.decompress(body["body"]) == b"sample"
 
     asyncio.run(run())
+
+
+def test_disconnect_during_request_decode_releases_admission(monkeypatch):
+    async def run():
+        decoding = asyncio.Event()
+        cancelled = asyncio.Event()
+        disconnect = asyncio.Event()
+        original = _native.decompress
+
+        async def stalled(body, encoding, limit):
+            decoding.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        async def echo(scope, receive, send):
+            assert (await receive())["body"] == b"sample"
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        middleware = CompressionMiddleware(echo, max_in_flight=1)
+        headers = [(b"content-encoding", b"gzip")]
+        delivered = False
+
+        async def receive():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": gzip.compress(b"sample")}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        monkeypatch.setattr(_native, "decompress", stalled)
+        first = asyncio.create_task(exchange(middleware, headers, receive))
+        try:
+            await asyncio.wait_for(decoding.wait(), 2)
+            disconnect.set()
+            assert await asyncio.wait_for(asyncio.shield(first), 1) == []
+            assert cancelled.is_set()
+        finally:
+            if not first.done():
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+
+        monkeypatch.setattr(_native, "decompress", original)
+        delivered = False
+        disconnect.clear()
+        assert (await exchange(middleware, headers, receive))[0]["status"] == 200
+
+    asyncio.run(run())
+
+
+def test_cancelling_request_during_decode_cleans_up_receive(monkeypatch):
+    async def run():
+        decoding = asyncio.Event()
+        decoder_cancelled = asyncio.Event()
+        monitoring = asyncio.Event()
+        monitor_cancelled = asyncio.Event()
+
+        async def stalled(body, encoding, limit):
+            decoding.set()
+            try:
+                await asyncio.Future()
+            finally:
+                decoder_cancelled.set()
+
+        delivered = False
+
+        async def receive():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": gzip.compress(b"sample")}
+            monitoring.set()
+            try:
+                await asyncio.Future()
+            finally:
+                monitor_cancelled.set()
+
+        async def app(scope, receive, send):
+            pytest.fail("cancelled decode reached application")
+
+        monkeypatch.setattr(_native, "decompress", stalled)
+        middleware = CompressionMiddleware(app, max_in_flight=1)
+        headers = [(b"content-encoding", b"gzip")]
+        first = asyncio.create_task(exchange(middleware, headers, receive))
+        try:
+            await asyncio.wait_for(decoding.wait(), 2)
+            await asyncio.wait_for(monitoring.wait(), 2)
+        finally:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        assert decoder_cancelled.is_set()
+        assert monitor_cancelled.is_set()
+
+    asyncio.run(run())
+
+
+def test_decode_finishes_before_disconnect_without_concurrent_receive(monkeypatch):
+    async def run():
+        monitoring = asyncio.Event()
+        monitor_finished = asyncio.Event()
+        disconnect = asyncio.Event()
+        original = _native.decompress
+        delivered = False
+        receiving = False
+
+        async def receive():
+            nonlocal delivered, receiving
+            assert not receiving
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": gzip.compress(b"sample")}
+            receiving = True
+            monitoring.set()
+            try:
+                await disconnect.wait()
+                return {"type": "http.disconnect"}
+            finally:
+                receiving = False
+                monitor_finished.set()
+
+        async def decode(body, encoding, limit):
+            await monitoring.wait()
+            return await original(body, encoding, limit)
+
+        monkeypatch.setattr(_native, "decompress", decode)
+
+        async def app(scope, receive, send):
+            assert monitor_finished.is_set()
+            assert (await receive())["body"] == b"sample"
+            disconnect.set()
+            assert (await receive())["type"] == "http.disconnect"
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        middleware = CompressionMiddleware(app)
+        headers = [(b"content-encoding", b"gzip")]
+        assert (await exchange(middleware, headers, receive))[0]["status"] == 200
+
+    asyncio.run(run())
